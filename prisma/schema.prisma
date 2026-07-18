@@ -1,0 +1,239 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum UserRole {
+  PLATFORM_ADMIN
+  ORG_ADMIN
+  COMPLIANCE_MANAGER
+  COURSE_AUTHOR
+  LEARNER
+}
+
+enum CourseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum AssignmentStatus {
+  ACTIVE
+  CANCELLED
+}
+
+enum AssignmentItemType {
+  COURSE
+  LEARNING_PATH
+}
+
+enum EnrollmentSource {
+  SELF_SERVE
+  ASSIGNED
+}
+
+enum EnrollmentStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+  OVERDUE
+  EXPIRED
+}
+
+model Organization {
+  id                  String              @id @default(cuid())
+  name                String
+  slug                String              @unique
+  status              OrganizationStatus  @default(ACTIVE)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  users               User[]
+  courses             Course[]
+  learningPaths       LearningPath[]
+  assignments         Assignment[]
+  enrollments         Enrollment[]
+  certifications      Certification[]
+  complianceSnapshots ComplianceSnapshot[]
+  auditLogs           AuditLog[]
+}
+
+model User {
+  id                String        @id @default(cuid())
+  organizationId    String?
+  email             String        @unique
+  name              String
+  role              UserRole
+  managerId         String?
+  isActive          Boolean       @default(true)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  organization      Organization? @relation(fields: [organizationId], references: [id])
+  manager           User?         @relation("UserManager", fields: [managerId], references: [id])
+  directReports     User[]        @relation("UserManager")
+  authoredCourses   Course[]      @relation("CourseAuthor")
+  assignments       Assignment[]  @relation("AssignmentCreator")
+  enrollments       Enrollment[]
+  certifications    Certification[]
+  auditLogs         AuditLog[]
+
+  @@index([organizationId, role])
+  @@index([managerId])
+}
+
+model Course {
+  id                    String       @id @default(cuid())
+  organizationId        String
+  authorId              String
+  title                 String
+  slug                  String
+  description           String
+  category              String
+  status                CourseStatus @default(DRAFT)
+  estimatedMinutes      Int
+  assessmentQuestionCount Int
+  passingScore          Int
+  recertificationMonths Int?
+  awardsCertificate     Boolean      @default(true)
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
+  publishedAt           DateTime?
+  organization          Organization @relation(fields: [organizationId], references: [id])
+  author                User         @relation("CourseAuthor", fields: [authorId], references: [id])
+  learningPathCourses   LearningPathCourse[]
+  enrollments           Enrollment[]
+
+  @@unique([organizationId, slug])
+  @@index([organizationId, status])
+}
+
+model LearningPath {
+  id               String             @id @default(cuid())
+  organizationId   String
+  title            String
+  slug             String
+  description      String
+  isPublished      Boolean            @default(false)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  organization     Organization       @relation(fields: [organizationId], references: [id])
+  courses          LearningPathCourse[]
+  assignments      Assignment[]
+
+  @@unique([organizationId, slug])
+  @@index([organizationId, isPublished])
+}
+
+model LearningPathCourse {
+  id             String       @id @default(cuid())
+  learningPathId String
+  courseId       String
+  sortOrder      Int
+  learningPath   LearningPath @relation(fields: [learningPathId], references: [id], onDelete: Cascade)
+  course         Course       @relation(fields: [courseId], references: [id])
+
+  @@unique([learningPathId, courseId])
+  @@unique([learningPathId, sortOrder])
+}
+
+model Assignment {
+  id               String             @id @default(cuid())
+  organizationId   String
+  assignedByUserId String
+  itemType         AssignmentItemType
+  courseId         String?
+  learningPathId   String?
+  title            String
+  status           AssignmentStatus   @default(ACTIVE)
+  isMandatory      Boolean            @default(true)
+  dueDate          DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  organization     Organization       @relation(fields: [organizationId], references: [id])
+  assignedBy       User               @relation("AssignmentCreator", fields: [assignedByUserId], references: [id])
+  course           Course?            @relation(fields: [courseId], references: [id])
+  learningPath     LearningPath?      @relation(fields: [learningPathId], references: [id])
+  enrollments      Enrollment[]
+
+  @@index([organizationId, status])
+}
+
+model Enrollment {
+  id               String           @id @default(cuid())
+  organizationId   String
+  userId           String
+  courseId         String
+  assignmentId     String?
+  source           EnrollmentSource
+  status           EnrollmentStatus @default(NOT_STARTED)
+  dueDate          DateTime?
+  startedAt        DateTime?
+  completedAt      DateTime?
+  expiresAt        DateTime?
+  certificateIssuedAt DateTime?
+  lastAssessmentScore Int?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  organization     Organization     @relation(fields: [organizationId], references: [id])
+  user             User             @relation(fields: [userId], references: [id])
+  course           Course           @relation(fields: [courseId], references: [id])
+  assignment       Assignment?      @relation(fields: [assignmentId], references: [id])
+  certifications   Certification[]
+
+  @@unique([userId, courseId, assignmentId])
+  @@index([organizationId, status, dueDate])
+  @@index([userId, status])
+}
+
+model Certification {
+  id             String       @id @default(cuid())
+  organizationId String
+  userId         String
+  courseId       String
+  enrollmentId   String
+  issuedAt       DateTime
+  expiresAt      DateTime?
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  user           User         @relation(fields: [userId], references: [id])
+  course         Course       @relation(fields: [courseId], references: [id])
+  enrollment     Enrollment   @relation(fields: [enrollmentId], references: [id])
+
+  @@index([organizationId, expiresAt])
+  @@index([userId, courseId])
+}
+
+model ComplianceSnapshot {
+  id                 String       @id @default(cuid())
+  organizationId     String
+  managerUserId      String
+  capturedAt         DateTime     @default(now())
+  compliantCount     Int
+  overdueCount       Int
+  expiringSoonCount  Int
+  organization       Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, managerUserId, capturedAt])
+}
+
+model AuditLog {
+  id             String       @id @default(cuid())
+  organizationId String?
+  actorUserId    String?
+  action         String
+  targetType     String
+  targetId       String
+  metadataJson   String?
+  createdAt      DateTime     @default(now())
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+  actor          User?        @relation(fields: [actorUserId], references: [id])
+
+  @@index([organizationId, action, createdAt])
+}
