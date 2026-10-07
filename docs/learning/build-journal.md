@@ -167,3 +167,50 @@ Reviewer focus:
 - `src/components/assignments/ComplianceOverview.tsx` - verify the UI preserves row-level evidence and does not hide actionable data behind one metric.
 - `tests/tenant-isolation.test.ts` - verify the isolation test targets the query shape that matters most.
 Junior reviewer trap: Approving a compliance dashboard that looks polished but is built from incorrectly scoped data.
+
+## Retrospective - the journal checked against the code
+
+Each slice above lists "Reviewer focus" items. This section answers them from the code as it stands, citing what was read or run.
+
+### Slice 1
+
+- *"Verify the separation between `Assignment`, `Enrollment`, and `Certification`."* Holds (`prisma/schema.prisma:147-211`). The separation has one sharp edge: `Certification` has no unique key and is never revoked, so it can disagree with its enrollment (see `../architecture/domain-model.md`).
+- *"Verify the permission list matches the product actions we actually expose."* Holds: 9 permissions (`src/types/auth.ts:11-20`), each used by at least one service (read). Executed: the matrix in `policies.ts` gives LEARNER exactly two permissions.
+- *"Verify the placeholder session boundary stays obviously non-production."* Holds - tokens are role nicknames. Two non-obvious behaviours: identity defaults to `manager` when no cookie is set (`src/lib/auth/session.ts:32`, `src/lib/api/client.ts:17`), and all five identities are in one organization (executed), so multi-tenancy cannot be exercised through the demo adapter.
+
+### Slice 2
+
+- *"Verify tenant membership is checked for non-platform roles near the top of the file."* Holds (`src/lib/permissions/requirePermission.ts:16-18`). In practice `requireActorOrganization()` then also rejects platform admins without an organization (`src/services/serviceHelpers.ts:10-16`; executed).
+- *"Verify `findCourseById()` and the senior note around `publishCourse()`."* The pre-read holds. The note's premise ("Prisma update() only keys by unique fields", `src/repositories/courseRepository.ts:87`) is outdated for Prisma 5+, which this repo uses.
+- *"Verify the `organizationId` filter is present on reporting queries."* Holds for `listEnrollmentsForUsers()` (`src/repositories/enrollmentRepository.ts:88-92`) and for `expirePastDueEnrollments()` - which nothing calls.
+
+### Slice 3
+
+- *"Verify learners only see published courses near `listCourses()` and that `publishCourse()` blocks empty assessments."* Both hold (`src/services/courseService.ts:31-34`, `:79-81`). But because the browser defaults to the manager identity, the "Learner Dashboard" shows drafts unless the cookie is set.
+- *"Verify unpublished courses cannot be added to a path."* Holds (`src/services/learningPathService.ts:74-76`). The path's own `isPublished` flag is never checked by assignment (`src/services/assignmentService.ts:63-71`).
+- *"Verify the route stays thin."* Holds for all 10 route files.
+
+### Slice 4
+
+- *"Verify the transaction starts before the assignment row and enrollments are written together."* Holds (`assignmentService.ts:84-128`). Missed: the enrollment upsert's update branch is unreachable from here, so re-assignment duplicates enrollments.
+- *"Verify `transitionEnrollmentStatus()` rejects invalid resurrection near the top and the certificate write shares the transaction lower down."* Both hold (`src/services/enrollmentService.ts:21-23`, `:66-78`). Executed: the function also turns `COMPLETED` + failing score into `IN_PROGRESS`.
+- *"Verify validation happens before the service call."* Holds (`src/app/api/assignments/route.ts:15-16`).
+- *Junior trap, "a transactionless bulk write".* Avoided for create; `cancelAssignment()` is transactionless but is a single-row write plus an audit row.
+
+### Slice 5
+
+- *"Verify team scoping happens before enrollment reads in `getTeamCompliance()`."* Holds (`src/services/complianceService.ts:44-53`).
+- *"Verify the UI preserves row-level evidence."* Holds (`src/components/assignments/ComplianceOverview.tsx:38-56`), and it matters more than the journal suggests: because no code sets `OVERDUE`/`EXPIRED`, the row table is the only place past-due work is visible.
+- *"Verify the isolation test targets the query shape that matters most."* It targets `findCourseById()`. Arguably `findEnrollmentById()` matters more - it gates the certificate-issuing write - and it has no test.
+
+## What the journal does not record
+
+- **There is no seed.** Stage 7 and the slices never mention how the demo identities' user rows get into the database; `src/seed/demoSeed.ts` is a description, not a script, and every write fails a foreign key on an empty database.
+- **Who marks work overdue or expired.** The schema and transition logic assume a job that does; the only candidate (`expirePastDueEnrollments()`) is not wired up.
+- **The submit-for-others decision.** Granting `enrollments:submitAssessment` to managers and admins (`src/lib/permissions/policies.ts:17`) is a product decision with audit consequences; it deserves a decision-log entry.
+
+## Exercises (Goal + Check)
+
+1. **Junior - Goal:** verify one Slice 2 item yourself before reading the answer. **Check:** your file:line matches the retrospective's.
+2. **Mid - Goal:** write the decision-log entry "Who may record an assessment result". **Check:** at least three options (learner only; learner + direct manager; any privileged role), with the audit and fraud implications of each.
+3. **Senior - Goal:** write the Slice 6 plan. **Check:** ordered by risk - assessment-submission scope, overdue/expiry job, compliance-summary fix, re-assignment de-duplication, seed script - each with the test that proves it.

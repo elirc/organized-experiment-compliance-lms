@@ -79,3 +79,62 @@
 6. `src/repositories/complianceRepository.ts` - `createComplianceSnapshot()` stores the derived snapshot.
 7. `src/repositories/auditLogRepository.ts` - `createAuditLog()` records `job.complianceSnapshot.completed`.
 8. Returns `200` with the snapshot row.
+
+## Corrections to the flows above
+
+- **Bulk assign a learning path, step 6.** "Loads the path and its ordered courses" is right; it loads *all* members regardless of course status (`src/repositories/learningPathRepository.ts:49-56`). Step 7 is where unpublished members are caught.
+- **Bulk assign, step 10.** "Creates or updates" - from this flow it always creates, because the upsert key contains the assignment id generated in step 9 (`src/services/assignmentService.ts:85-107`). See `../architecture/request-lifecycle.md`.
+- **Submit passing assessment, steps 5-6.** The repository read (`findEnrollmentById()`, `src/services/enrollmentService.ts:31`) happens *before* the transition check (`:45`), so step 6 precedes step 5.
+- **Run compliance snapshot job, step 3.** "Loads the manager team" - specifically the team of the hard-coded user id `"user_manager"` (`src/services/complianceService.ts:74`), whoever the caller is, and the snapshot is stored under that manager (`:82`). The job snapshots one team in one organization per call.
+
+## Line anchors
+
+| Flow | Key lines |
+| --- | --- |
+| Create course | route `src/app/api/courses/route.ts:20-27`; schema `src/lib/validation/courseSchemas.ts:9-19`; service `src/services/courseService.ts:39-64`; repo `src/repositories/courseRepository.ts:34-50` |
+| Reject learner | `src/services/courseService.ts:40` -> `src/lib/permissions/requirePermission.ts:12-14` -> `src/lib/api/response.ts:20-31` |
+| Add course to path | route `src/app/api/learning-paths/[pathId]/courses/route.ts:12-23`; service `src/services/learningPathService.ts:54-98`; repo `src/repositories/learningPathRepository.ts:60-73` |
+| Bulk assign | route `src/app/api/assignments/route.ts:12-19`; schema `src/lib/validation/assignmentSchemas.ts:9-43`; service `src/services/assignmentService.ts:31-129` |
+| Submit assessment | route `src/app/api/enrollments/[enrollmentId]/attempt/route.ts:12-23`; service `src/services/enrollmentService.ts:28-94` |
+| Manager dashboard | page `src/app/dashboard/manager/page.tsx:5-20`; component `src/components/assignments/ComplianceOverview.tsx:12-62`; hook `src/hooks/useTeamCompliance.ts:27-32`; service `src/services/complianceService.ts:41-66` |
+| Snapshot job | route `src/app/api/internal/jobs/compliance-snapshots/route.ts:11-17`; service `src/services/complianceService.ts:68-96` |
+
+## Flow: What the "Learner Dashboard" actually loads (new)
+
+1. `src/app/dashboard/learner/page.tsx:6` - `getServerSession()` reads header, then cookie `demo_session`, then falls back to `"manager"` (`src/lib/auth/session.ts:32`). The banner in `AppShell` therefore shows "Morgan Manager (COMPLIANCE_MANAGER)" on a fresh browser (`src/components/layout/AppShell.tsx:38-40`).
+2. `src/components/courses/CourseCatalog.tsx:12` -> `src/hooks/useCourses.ts:23-28` -> `apiFetch("/api/courses")`.
+3. `src/lib/api/client.ts:7-18` - same fallback: no cookie means `x-demo-session: manager`.
+4. `src/services/courseService.ts:31-36` - the published-only filter applies to `LEARNER` only, so the manager receives drafts too.
+5. `CourseCatalog` renders every course with its status badge (`CourseCatalog.tsx:31`).
+
+So the page titled "Learner Dashboard" demonstrates the manager's view unless you set the cookie yourself. Nothing in the UI sets it (grep for `demo_session` finds only the two readers). Read from code; not run.
+
+## Flow: The compliance numbers, end to end (new)
+
+1. `src/services/complianceService.ts:44` - team = active users whose `managerId` is the caller, in the caller's org (`src/repositories/userRepository.ts:22-32`).
+2. `complianceService.ts:50-53` - one query for all their enrollments (`src/repositories/enrollmentRepository.ts:82-100`), including `user`, `course`, and `certifications`.
+3. `complianceService.ts:55-65` - per user, `summarizeEnrollments()` (`:16-39`) produces three counters. Each enrollment lands in at most one bucket, checked in this order: `OVERDUE` status -> expiring within 30 days -> `COMPLETED`.
+4. `src/components/assignments/ComplianceOverview.tsx:30-32` renders "N compliant | N expiring soon | N overdue" and the row table.
+
+**Executed** (`summarizeEnrollments` sliced from lines 16-39) on six rows:
+
+| Row | Bucket |
+| --- | --- |
+| `OVERDUE`, expires in 5 days | overdue (status checked first) |
+| `COMPLETED`, expires in 10 days | expiring soon - **not** counted as compliant |
+| `COMPLETED`, expired 10 days ago | **compliant** |
+| `COMPLETED`, no expiry | compliant |
+| `IN_PROGRESS` | none |
+| `NOT_STARTED` (imagine it is past due) | none |
+
+Result: `{ compliantCount: 2, overdueCount: 1, expiringSoonCount: 1 }`. Two lessons: an already-lapsed certification is reported as compliant (no code moves it to `EXPIRED`, see `../architecture/domain-model.md`), and a past-due `NOT_STARTED` enrollment is invisible in the counters because nothing ever sets `OVERDUE`. The row table still shows such enrollments with their due date, which is the "row-level evidence" the component header argues for (`ComplianceOverview.tsx:7`) - and here it is the only place the problem is visible.
+
+The response also carries every enrollment's full `user` and `course` objects plus `certifications` (`enrollmentRepository.ts:93-97`), while the hook types only `id`, `status`, `dueDate`, and `course.title` (`src/hooks/useTeamCompliance.ts:19-24`). The payload is larger than the UI needs and includes the user rows' email and role fields.
+
+## Exercises (Goal + Check)
+
+1. **Junior - Goal:** trace the 403 for a learner creating a course and name the line that throws. **Check:** `requirePermission.ts:13`.
+2. **Junior - Goal:** find which user's team the snapshot job summarises. **Check:** `"user_manager"`, `complianceService.ts:74`.
+3. **Mid - Goal:** make the learner dashboard use the learner identity without editing auth. **Check:** set `demo_session=learner` in the browser; the banner shows Lane Learner and only `PUBLISHED` courses appear.
+4. **Mid - Goal:** fix the stale-COMPLETED bucket. **Check:** `summarizeEnrollments()` counts a `COMPLETED` row with `expiresAt < now` as non-compliant (a new "expired" counter or the overdue counter), and the executed six-row case changes from 2 compliant to 1.
+5. **Senior - Goal:** trim the compliance payload. **Check:** the repository uses `select` for the fields the UI renders, and no user email leaves the API on this route.
